@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from "react";
+import { Mic, Printer, Square } from "lucide-react";
 import { api } from "../api.js";
 import {
   AssumptionTag,
@@ -10,6 +11,232 @@ import {
 } from "../components/bits.jsx";
 
 const TASK_STATUSES = ["Due", "Done", "Missed", "Escalated"];
+
+/* ------------------------------------------------------------------ #
+   P0-4 — read-aloud (Web Speech API) + print packet. No server, no
+   dependency: the browser reads the verified instruction text aloud, or
+   prints just this card as a take-home packet.
+   ------------------------------------------------------------------ */
+function speak(text, { onStart, onEnd } = {}) {
+  if (!("speechSynthesis" in window)) return false;
+  window.speechSynthesis.cancel();
+  const u = new SpeechSynthesisUtterance(text);
+  u.rate = 0.95;
+  u.lang = "en-US";
+  u.onstart = onStart;
+  u.onend = onEnd;
+  u.onerror = onEnd;
+  window.speechSynthesis.speak(u);
+  return true;
+}
+
+function stopSpeaking() {
+  if ("speechSynthesis" in window) window.speechSynthesis.cancel();
+}
+
+/* ------------------------------------------------------------------ #
+   P1-5 — live guardrail demo: paste (or preset) candidate LLM output,
+   the backend validator reports every violation. Code decides what ships.
+   ------------------------------------------------------------------ */
+const GUARDRAIL_PRESETS = [
+  {
+    label: "Poisoned — drug + dose",
+    text: "Take 50 mg metformin twice daily with dinner.",
+  },
+  {
+    label: "Poisoned — fake date",
+    text: "Your follow-up appointment is on 12/25 at the cardiology clinic.",
+  },
+  {
+    label: "Clean — slot placeholders only",
+    text: "Take {DRUG_1} as directed. Your follow-up is {FOLLOWUP_DATE} with {INTERVENTION}.",
+  },
+];
+
+function GuardrailDemo() {
+  const [text, setText] = useState(GUARDRAIL_PRESETS[0].text);
+  const [res, setRes] = useState(null);
+  const [busy, setBusy] = useState(false);
+
+  const run = async (t) => {
+    const body = t !== undefined ? t : text;
+    setText(body);
+    setBusy(true);
+    try {
+      const r = await api("/llm/guardrail", {
+        method: "POST",
+        body: { text: body },
+      });
+      setRes(r);
+    } catch (e) {
+      setRes({ accepted: false, reasons: [e.message], rule: "" });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Card
+      title="LLM guardrail — live demo"
+      description="Paste candidate LLM output; the validator reports every violation. The model only proposes — code decides what ships."
+      right={
+        <span className="text-[10px] uppercase tracking-wide font-bold bg-slate-100 text-slate-500 px-2 py-1 rounded-full">
+          POST /llm/guardrail
+        </span>
+      }
+    >
+      <div className="flex flex-wrap gap-2 mb-2">
+        {GUARDRAIL_PRESETS.map((p) => (
+          <button
+            key={p.label}
+            onClick={() => run(p.text)}
+            className="text-xs border border-slate-200 rounded-lg px-2.5 py-1.5 hover:bg-slate-50 hover:border-primary-300 transition-colors"
+          >
+            {p.label}
+          </button>
+        ))}
+      </div>
+      <div className="flex gap-2">
+        <textarea
+          value={text}
+          onChange={(e) => setText(e.target.value)}
+          rows={2}
+          className="flex-1 text-sm border border-slate-300 rounded px-3 py-2 font-mono"
+          placeholder="Candidate LLM output…"
+        />
+        <button
+          onClick={() => run()}
+          disabled={busy || !text.trim()}
+          className="px-4 py-2 rounded-lg bg-primary text-white text-sm font-medium disabled:opacity-40 hover:bg-primary-700 self-stretch"
+        >
+          {busy ? "Checking…" : "Run validator"}
+        </button>
+      </div>
+
+      {res && (
+        <div
+          className={`mt-3 rounded-lg border px-3 py-2.5 text-sm ${
+            res.accepted
+              ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+              : "border-rose-200 bg-rose-50 text-rose-800"
+          }`}
+        >
+          <div className="font-semibold">
+            {res.accepted
+              ? "✓ accepted — every slot left for code to fill"
+              : `✗ rejected — ${res.reasons.length} violation${
+                  res.reasons.length > 1 ? "s" : ""
+                }`}
+          </div>
+          {!res.accepted && (
+            <ul className="mt-1.5 space-y-0.5 text-xs list-disc pl-4">
+              {res.reasons.map((r) => (
+                <li key={r}>{r}</li>
+              ))}
+            </ul>
+          )}
+          {res.rule && (
+            <div className="text-[11px] text-slate-600 mt-1.5">{res.rule}</div>
+          )}
+        </div>
+      )}
+    </Card>
+  );
+}
+
+/* ------------------------------------------------------------------ #
+   P1-9 — closed loop: task completion → expected avoided recompute.
+   Completing work changes the cohort number, with the same assumption
+   label the replay uses.
+   ------------------------------------------------------------------ */
+function ClosedLoop() {
+  const [s, setS] = useState(null);
+  const [err, setErr] = useState(null);
+
+  const load = () =>
+    api("/tasks/summary")
+      .then(setS)
+      .catch((e) => setErr(e.message));
+
+  useEffect(() => {
+    load();
+  }, []);
+
+  // refresh when the task table below changes status (window event keeps
+  // this component decoupled from the page's fetch logic)
+  useEffect(() => {
+    const onChange = () => load();
+    window.addEventListener("caretrace:tasks", onChange);
+    return () => window.removeEventListener("caretrace:tasks", onChange);
+  }, []);
+
+  if (err) return <ErrorBox message={err} />;
+  if (!s) return <Spinner label="Loading loop…" rows={2} />;
+
+  const pctDone = Math.round(s.completion_rate * 100);
+  return (
+    <Card
+      title="Closed loop — completed work changes the number"
+      description="Every task you mark Done is re-summed into the cohort's expected-avoided figure"
+      right={<AssumptionTag />}
+    >
+      <div className="grid sm:grid-cols-3 gap-4">
+        <div>
+          <div className="text-[11px] uppercase tracking-wide font-semibold text-slate-500">
+            completion
+          </div>
+          <div className="text-3xl font-bold text-slate-900 mt-1">
+            {pctDone}%
+          </div>
+          <div className="mt-2 h-2 bg-slate-100 rounded overflow-hidden">
+            <div
+              className="h-2 bg-emerald-500 rounded transition-all"
+              style={{ width: `${pctDone}%` }}
+            />
+          </div>
+          <div className="text-[11px] text-slate-500 mt-1">
+            {s.done} of {s.total} tasks done
+          </div>
+        </div>
+        <div>
+          <div className="text-[11px] uppercase tracking-wide font-semibold text-slate-500">
+            patients covered
+          </div>
+          <div className="text-3xl font-bold text-primary-700 mt-1">
+            {s.patients_covered}
+          </div>
+          <div className="text-[11px] text-slate-500 mt-1">
+            with ≥1 completed task
+          </div>
+        </div>
+        <div>
+          <div className="text-[11px] uppercase tracking-wide font-semibold text-slate-500">
+            expected avoided (from done)
+          </div>
+          <div className="text-3xl font-bold text-emerald-700 mt-1">
+            {s.expected_avoided_from_done.toFixed(3)}
+          </div>
+          <div className="text-[11px] text-slate-500 mt-1">
+            risk × effect (mid), same definition as the replay
+          </div>
+        </div>
+      </div>
+      <div className="flex flex-wrap gap-2 mt-3">
+        {Object.entries(s.counts).map(([k, v]) => (
+          <span
+            key={k}
+            className="text-xs border border-slate-200 rounded-full px-2.5 py-0.5 bg-slate-50"
+          >
+            {k}: <b>{v}</b>
+          </span>
+        ))}
+      </div>
+      <div className="text-[11px] text-slate-500 mt-2">
+        {s.note} <b className="capitalize">{s.label}</b>
+      </div>
+    </Card>
+  );
+}
 
 export default function Discharge({ role, onOpenPatient }) {
   const [list, setList] = useState(null);
@@ -25,6 +252,10 @@ export default function Discharge({ role, onOpenPatient }) {
   const [chat, setChat] = useState([]);
   const [chatBusy, setChatBusy] = useState(false);
   const [escalations, setEscalations] = useState([]);
+  const [speaking, setSpeaking] = useState(false);
+
+  // stop speech if the user navigates away or switches patient
+  useEffect(() => () => stopSpeaking(), [patientId]);
 
   useEffect(() => {
     api("/worklist?hours=4")
@@ -67,6 +298,8 @@ export default function Discharge({ role, onOpenPatient }) {
       setFlash(`task #${id} → ${status} (logged in audit)`);
       const x = await api(`/discharge/${patientId}`);
       setD(x);
+      // let the closed-loop card re-sum the cohort number
+      window.dispatchEvent(new CustomEvent("caretrace:tasks"));
     } catch (e) {
       setError(e.message);
     }
@@ -170,7 +403,7 @@ export default function Discharge({ role, onOpenPatient }) {
             <Spinner label="Generating instructions…" />
           ) : (
             <>
-              <div className="flex flex-wrap items-center gap-2 mb-2">
+              <div className="no-print flex flex-wrap items-center gap-2 mb-2">
                 {ins.verified ? (
                   <span className="text-[11px] px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 font-medium">
                     ✓ verified — every slot filled from the record by code
@@ -183,10 +416,52 @@ export default function Discharge({ role, onOpenPatient }) {
                 <span className="text-[11px] px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 border border-slate-200">
                   source: {ins.source === "llm" ? "LLM (slots only)" : "fixed template (no LLM key)"}
                 </span>
+                {/* P0-4: read-aloud + print packet */}
+                <span className="ml-auto flex items-center gap-2">
+                  <button
+                    onClick={() => {
+                      if (speaking) {
+                        stopSpeaking();
+                        setSpeaking(false);
+                      } else {
+                        const ok = speak(
+                          (regional ? regional.text : ins.text) ||
+                            ins.text,
+                          {
+                            onStart: () => setSpeaking(true),
+                            onEnd: () => setSpeaking(false),
+                          }
+                        );
+                        if (ok) setSpeaking(true);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1.5 text-xs font-medium border border-slate-300 rounded-lg px-2.5 py-1.5 bg-white hover:bg-slate-50"
+                    title="Read these instructions aloud (browser speech)"
+                  >
+                    {speaking ? (
+                      <>
+                        <Square className="h-3.5 w-3.5" /> Stop
+                      </>
+                    ) : (
+                      <>
+                        <Mic className="h-3.5 w-3.5" /> Read aloud
+                      </>
+                    )}
+                  </button>
+                  <button
+                    onClick={() => window.print()}
+                    className="inline-flex items-center gap-1.5 text-xs font-medium border border-slate-300 rounded-lg px-2.5 py-1.5 bg-white hover:bg-slate-50"
+                    title="Print / save this packet as PDF"
+                  >
+                    <Printer className="h-3.5 w-3.5" /> Print packet
+                  </button>
+                </span>
               </div>
-              <pre className="whitespace-pre-wrap text-sm bg-slate-50 border border-slate-200 rounded p-3 leading-relaxed">
-                {ins.text}
-              </pre>
+              <div id="tour-instructions">
+                <pre className="whitespace-pre-wrap text-sm bg-slate-50 border border-slate-200 rounded p-3 leading-relaxed">
+                  {ins.text}
+                </pre>
+              </div>
               <div className="text-[11px] text-slate-500 mt-2">
                 The LLM only phrases placeholder text; code fills{" "}
                 {Object.keys(ins.slots_used).join(", ") || "—"} from the patient record.
@@ -405,6 +680,14 @@ export default function Discharge({ role, onOpenPatient }) {
           </div>
         )}
       </Card>
+
+      {/* P1-5 — live guardrail demo */}
+      <div id="tour-guardrail">
+        <GuardrailDemo />
+      </div>
+
+      {/* P1-9 — closed loop */}
+      <ClosedLoop />
     </div>
   );
 }

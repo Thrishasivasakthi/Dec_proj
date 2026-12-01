@@ -10,6 +10,7 @@ import {
   YAxis,
 } from "recharts";
 import { api } from "../api.js";
+import { Copy } from "lucide-react";
 import {
   AssumptionTag,
   Card,
@@ -24,6 +25,190 @@ const COLORS = {
   risk_only: "#2563eb",
   caretrace: "#1e3a5f",
 };
+
+/* ------------------------------------------------------------------ #
+   P2-12 — leaderboard (localStorage, survives reloads) + a shareable
+   result card the judge can copy as text and paste anywhere.
+   ------------------------------------------------------------------ */
+const LB_KEY = "caretrace_duel_leaderboard";
+
+function loadBoard() {
+  try {
+    return JSON.parse(localStorage.getItem(LB_KEY)) || [];
+  } catch {
+    return [];
+  }
+}
+
+function Leaderboard({ latest }) {
+  const [entries, setEntries] = useState(() => loadBoard());
+
+  useEffect(() => {
+    if (!latest) return;
+    const entry = {
+      ts: Date.now(),
+      budget: latest.budget_hours,
+      human_reached: latest.strategies.human.readmissions_reached,
+      caretrace_reached: latest.strategies.caretrace.readmissions_reached,
+      human_avoided: Number(
+        latest.strategies.human.expected_avoided_readmissions.toFixed(3)
+      ),
+      caretrace_avoided: Number(
+        latest.strategies.caretrace.expected_avoided_readmissions.toFixed(3)
+      ),
+      beat: latest.human_wins.length > 0,
+    };
+    const board = [entry, ...loadBoard()].slice(0, 10);
+    localStorage.setItem(LB_KEY, JSON.stringify(board));
+    setEntries(board);
+  }, [latest]);
+
+  if (!entries.length)
+    return (
+      <Card title="Leaderboard">
+        <div className="text-sm text-slate-500">
+          No runs yet — play a round and your score lands here (stored in
+          this browser).
+        </div>
+      </Card>
+    );
+
+  const best = entries.reduce((a, b) =>
+    b.human_reached > a.human_reached ? b : a
+  );
+
+  return (
+    <Card
+      title="Leaderboard — best human scores (this browser)"
+      right={
+        <span className="text-xs text-slate-500">
+          best: <b>{best.human_reached}</b> reached · beat CareTrace{" "}
+          <b>{entries.filter((e) => e.beat).length}</b>×
+        </span>
+      }
+    >
+      <div className="overflow-x-auto">
+        <table className="compact w-full text-sm">
+          <thead>
+            <tr className="text-left text-[11px] uppercase tracking-wide text-slate-500 bg-slate-50 border-b border-slate-200">
+              <th className="py-2.5 px-2">#</th>
+              <th>when</th>
+              <th className="text-right">budget</th>
+              <th className="text-right">you reached</th>
+              <th className="text-right">CareTrace</th>
+              <th className="text-right">you avoided</th>
+              <th className="text-right">CareTrace</th>
+              <th className="text-right">verdict</th>
+            </tr>
+          </thead>
+          <tbody>
+            {entries.map((e, i) => (
+              <tr key={e.ts} className="border-b border-slate-100">
+                <td className="px-2 font-medium text-slate-500">{i + 1}</td>
+                <td className="text-xs text-slate-500">
+                  {new Date(e.ts).toLocaleTimeString()}
+                </td>
+                <td className="text-right text-slate-600">{e.budget} h</td>
+                <td className="text-right font-semibold">
+                  {e.human_reached}
+                </td>
+                <td className="text-right font-semibold text-primary-700">
+                  {e.caretrace_reached}
+                </td>
+                <td className="text-right">{e.human_avoided}</td>
+                <td className="text-right text-primary-700">
+                  {e.caretrace_avoided}
+                </td>
+                <td className="text-right">
+                  {e.beat ? (
+                    <span className="text-[11px] font-semibold text-emerald-700">
+                      YOU WON
+                    </span>
+                  ) : (
+                    <span className="text-[11px] text-slate-400">
+                      CareTrace
+                    </span>
+                  )}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <button
+        onClick={() => {
+          localStorage.removeItem(LB_KEY);
+          setEntries([]);
+        }}
+        className="text-xs text-slate-400 hover:text-slate-600 mt-2"
+      >
+        clear leaderboard
+      </button>
+    </Card>
+  );
+}
+
+function ShareCard({ result, hours }) {
+  const [copied, setCopied] = useState(false);
+  if (!result) return null;
+
+  const h = result.strategies.human;
+  const c = result.strategies.caretrace;
+  const won = result.human_wins.length > 0;
+
+  const text = [
+    `CareTrace Duel — ${hours}h budget, 15 patients`,
+    `Me: ${h.readmissions_reached} real readmissions reached, ${h.expected_avoided_readmissions.toFixed(3)} expected avoided`,
+    `CareTrace: ${c.readmissions_reached} reached, ${c.expected_avoided_readmissions.toFixed(3)} avoided`,
+    won ? "Result: I beat the optimizer 🏆" : "Result: the optimizer won this round",
+    "Same patients, same budget, nothing rigged — try it yourself.",
+  ].join("\n");
+
+  return (
+    <Card
+      title="Share your result"
+      description="Copy the card below and paste it anywhere — the numbers are exactly what the scorer computed"
+      right={
+        <button
+          onClick={() => {
+            navigator.clipboard?.writeText(text).then(
+              () => {
+                setCopied(true);
+                setTimeout(() => setCopied(false), 2000);
+              },
+              () => setCopied(false)
+            );
+          }}
+          className="inline-flex items-center gap-1.5 text-xs font-medium border border-slate-300 rounded-lg px-2.5 py-1.5 bg-white hover:bg-slate-50"
+        >
+          <Copy className="h-3.5 w-3.5" /> {copied ? "copied!" : "copy card"}
+        </button>
+      }
+    >
+      <div className="rounded-xl hero-gradient text-white p-4 text-sm space-y-1.5">
+        <div className="text-[10px] uppercase tracking-wide text-indigo-200 font-bold">
+          CareTrace Duel · {hours} h budget · 15 patients
+        </div>
+        <div className="text-lg font-bold">
+          {won ? "🏆 I beat the optimizer" : "⚖️ The optimizer won this round"}
+        </div>
+        <div className="text-indigo-100/90">
+          Me: <b>{h.readmissions_reached}</b> reached · CareTrace:{" "}
+          <b>{c.readmissions_reached}</b> reached
+        </div>
+        <div className="text-indigo-100/90">
+          Expected avoided — me {h.expected_avoided_readmissions.toFixed(3)}{" "}
+          vs CareTrace{" "}
+          {c.expected_avoided_readmissions.toFixed(3)}{" "}
+          <span className="text-[10px] uppercase">(assumed effects)</span>
+        </div>
+        <div className="text-[11px] text-indigo-200 pt-1">
+          Same patients, same budget, nothing rigged.
+        </div>
+      </div>
+    </Card>
+  );
+}
 
 export default function Duel() {
   const [session, setSession] = useState(null);
@@ -107,6 +292,7 @@ export default function Duel() {
         description="Risk stays hidden until you commit. Every judge gets the same 15 patients (seed 2042)."
       />
 
+      <div id="tour-duel">
       <Card title="Pick your call list">
         <p className="text-sm text-slate-600 mb-3">
           Risk is hidden. Each patient shows the <b>modifiable</b> drivers (the
@@ -214,6 +400,7 @@ export default function Duel() {
           </button>
         </div>
       </Card>
+      </div>
 
       {result && (
         <>
@@ -273,6 +460,10 @@ export default function Duel() {
           </Card>
         </>
       )}
+
+      {/* P2-12 — leaderboard + shareable result card */}
+      <ShareCard result={result} hours={hours} />
+      <Leaderboard latest={result} />
     </div>
   );
 }

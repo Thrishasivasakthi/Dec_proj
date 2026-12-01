@@ -106,3 +106,68 @@ table.compact td {
   background: rgb(148 163 184 / 0.5);
   border-radius: 999px;
 }
+
+/* ------------------------------------------------------------------ #
+   Print — the discharge packet: only the instructions card prints,
+   navigation/chrome is hidden, backgrounds flattened for toner.
+   ------------------------------------------------------------------ */
+@media print {
+  @page {
+    margin: 14mm;
+  }
+  body {
+    background: #fff !important;
+  }
+  aside,
+  header,
+  footer,
+  .no-print,
+  button,
+  select,
+  input,
+  textarea {
+    display: none !important;
+  }
+  main {
+    overflow: visible !important;
+    padding: 0 !important;
+  }
+  .print-area {
+    display: block !important;
+  }
+  .card-shadow,
+  .card-shadow-lg,
+  .hero-gradient {
+    box-shadow: none !important;
+    background: #fff !important;
+    color: #0f172a !important;
+    border: 1px solid #cbd5e1 !important;
+  }
+  pre {
+    white-space: pre-wrap !important;
+    border-color: #cbd5e1 !important;
+    background: #f8fafc !important;
+  }
+  section {
+    break-inside: avoid;
+  }
+}
+
+/* ------------------------------------------------------------------ #
+   Guided tour — spotlight ring around the element being explained
+   ------------------------------------------------------------------ */
+.tour-spotlight {
+  position: fixed;
+  z-index: 60;
+  border-radius: 12px;
+  pointer-events: none;
+  box-shadow:
+    0 0 0 9999px rgb(15 23 42 / 0.55),
+    0 0 0 3px rgb(99 102 241 / 0.9),
+    0 0 24px rgb(99 102 241 / 0.6);
+  transition:
+    top 0.35s ease,
+    left 0.35s ease,
+    width 0.35s ease,
+    height 0.35s ease;
+}

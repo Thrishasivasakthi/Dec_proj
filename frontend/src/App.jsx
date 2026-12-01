@@ -6,12 +6,13 @@ import {
   ClipboardList,
   FileText,
   Menu,
+  Play,
   Search,
   Shield,
   Swords,
   X,
 } from "lucide-react";
-import { api, getRole, setRole } from "./api.js";
+import { API, api, getRole, setRole } from "./api.js";
 import Worklist from "./pages/Worklist.jsx";
 import Patient from "./pages/Patient.jsx";
 import Discharge from "./pages/Discharge.jsx";
@@ -400,6 +401,346 @@ function ProfileMenu({ role, switchRole }) {
 }
 
 /* ------------------------------------------------------------------ #
+   P0-1 — guided "Discharge Day" story tour: eight stops that walk a
+   judge through the product in order, spotlighting the exact element
+   each stop is about. Navigates real routes; nothing is faked.
+   ------------------------------------------------------------------ */
+const TOUR_STEPS = [
+  {
+    tab: "Worklist",
+    target: "tour-hero",
+    title: "Discharge morning — who do we call first?",
+    body: "60 patients are being discharged. Risk alone would call the sickest — CareTrace orders the list by how much a call can change, under your time budget. The replay strip is the evidence: 200 simulated days, held-out patients.",
+  },
+  {
+    tab: "Worklist",
+    target: "tour-sweep",
+    title: "What if you only had 2 hours?",
+    body: "Every card here is a real optimizer run at that budget. Click one to load it. Notice the unreviewed-flag count is identical at every budget: less time never creates fewer alerts — it only means fewer get answered.",
+  },
+  {
+    tab: "Patient",
+    patientId: 22339,
+    target: "tour-whatif",
+    title: "Ask the model what-if",
+    body: "Move a modifiable driver — medications, follow-up visits, discharge destination — and the actual XGBoost + isotonic model re-scores the record live. Demographics and history stay locked. It's a scenario, not a causal claim.",
+  },
+  {
+    tab: "Patient",
+    patientId: 22339,
+    target: "tour-journey",
+    title: "The 30-day journey, both lanes",
+    body: "Same patient, two lanes: without CareTrace the risk accrues untouched; with CareTrace the matched intervention fires inside its assumed window and bends the curve. Every number here is tagged as an assumption — the real risk never changes.",
+  },
+  {
+    tab: "Discharge",
+    target: "tour-instructions",
+    title: "Hand the patient a packet they can use",
+    body: "Instructions are slot-verified: code fills every drug, date and dose from the record — the LLM only phrases around placeholders. Read them aloud for the patient, or print the packet to take home.",
+  },
+  {
+    tab: "Discharge",
+    target: "tour-guardrail",
+    title: "Watch the guardrail say no",
+    body: "Feed the validator LLM-style output with a drug name, a dose or a date — it rejects every violation. This is why the system rule says the LLM only phrases: code decides what ships.",
+  },
+  {
+    tab: "Ops",
+    target: "tour-replay",
+    title: "The evidence room",
+    body: "A 200-day replay against risk-only and human baselines, model rigor versus simple baselines on the same split, fairness by group, and a 7-day bed forecast — every assumption labelled where it appears.",
+  },
+  {
+    tab: "Duel",
+    target: "tour-duel",
+    title: "Now beat it yourself",
+    body: "15 patients, risk hidden, same budget as the machine. Pick your call list, reveal, and your score lands on the leaderboard. Nothing is rigged — every judge gets the same 15 patients.",
+  },
+];
+
+function GuidedTour({ onDone }) {
+  const [i, setI] = useState(0);
+  const [rect, setRect] = useState(null);
+  const step = TOUR_STEPS[i];
+  const last = i === TOUR_STEPS.length - 1;
+
+  // navigate to the step's real route
+  useEffect(() => {
+    const h =
+      step.tab === "Patient"
+        ? `#/patient/${step.patientId}`
+        : HASH_FOR[step.tab];
+    if (window.location.hash !== h) window.location.hash = h;
+  }, [step]);
+
+  // find + spotlight the target (pages load async → retry briefly)
+  useEffect(() => {
+    let tries = 0;
+    let retry = null;
+    let settle = null;
+    setRect(null);
+
+    const measure = (el) => {
+      el.scrollIntoView({ block: "center", behavior: "smooth" });
+      settle = setTimeout(() => {
+        const r = el.getBoundingClientRect();
+        const pad = 8;
+        const top = Math.max(8, r.top - pad);
+        const bottom = Math.min(window.innerHeight - 8, r.bottom + pad);
+        const left = Math.max(8, r.left - pad);
+        const right = Math.min(window.innerWidth - 8, r.right + pad);
+        setRect({ top, left, width: right - left, height: bottom - top });
+      }, 450);
+    };
+
+    const find = () => {
+      const el = document.getElementById(step.target);
+      if (el) measure(el);
+      else if (tries++ < 40) retry = setTimeout(find, 100);
+    };
+    const start = setTimeout(find, 200);
+
+    const onResize = () => {
+      const el = document.getElementById(step.target);
+      if (el) {
+        const r = el.getBoundingClientRect();
+        setRect({
+          top: Math.max(8, r.top - 8),
+          left: Math.max(8, r.left - 8),
+          width: Math.min(r.width + 16, window.innerWidth - 16),
+          height: Math.min(r.height + 16, window.innerHeight - 16),
+        });
+      }
+    };
+    window.addEventListener("resize", onResize);
+
+    return () => {
+      clearTimeout(start);
+      clearTimeout(retry);
+      clearTimeout(settle);
+      window.removeEventListener("resize", onResize);
+    };
+  }, [step]);
+
+  // Esc skips the tour
+  useEffect(() => {
+    const onKey = (e) => e.key === "Escape" && onDone();
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onDone]);
+
+  const go = (n) => {
+    if (n < 0) return;
+    if (n >= TOUR_STEPS.length) return onDone();
+    setI(n);
+  };
+
+  return (
+    <>
+      {rect && (
+        <div
+          className="tour-spotlight"
+          style={{ top: rect.top, left: rect.left, width: rect.width, height: rect.height }}
+        />
+      )}
+      <div className="fixed bottom-6 left-1/2 -translate-x-1/2 z-[70] w-[min(560px,calc(100vw-2rem))] bg-white rounded-2xl card-shadow-lg border border-slate-200 overflow-hidden">
+        <div className="hero-gradient text-white px-5 py-3 flex items-center justify-between gap-3">
+          <div className="min-w-0">
+            <p className="text-[10px] uppercase tracking-wide font-bold text-indigo-200">
+              guided tour · discharge day · stop {i + 1} of {TOUR_STEPS.length}
+            </p>
+            <p className="text-sm font-semibold truncate">{step.title}</p>
+          </div>
+          <button
+            onClick={onDone}
+            aria-label="Skip tour"
+            className="shrink-0 p-1.5 rounded-lg hover:bg-white/15 transition-colors"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+        <div className="px-5 py-4">
+          <p className="text-sm text-slate-600 leading-relaxed">{step.body}</p>
+          <div className="flex items-center gap-2 mt-4">
+            <button
+              onClick={() => go(i - 1)}
+              disabled={i === 0}
+              className="px-3 py-1.5 rounded-lg border border-slate-300 text-sm font-medium disabled:opacity-40 hover:bg-slate-50"
+            >
+              Back
+            </button>
+            <button
+              onClick={() => go(i + 1)}
+              className="px-4 py-1.5 rounded-lg bg-primary text-white text-sm font-medium hover:bg-primary-700"
+            >
+              {last ? "Finish tour" : "Next"}
+            </button>
+            <div className="flex gap-1 ml-auto">
+              {TOUR_STEPS.map((_, n) => (
+                <button
+                  key={n}
+                  onClick={() => go(n)}
+                  aria-label={`Go to stop ${n + 1}`}
+                  className={`h-1.5 rounded-full transition-all ${
+                    n === i ? "w-5 bg-primary" : "w-1.5 bg-slate-300 hover:bg-slate-400"
+                  }`}
+                />
+              ))}
+            </div>
+          </div>
+        </div>
+      </div>
+    </>
+  );
+}
+
+/* ------------------------------------------------------------------ #
+   P2-15 — ⌘K / Ctrl-K command palette: navigate, switch role, start the
+   tour, open the API docs, or jump straight to any scored patient.
+   ------------------------------------------------------------------ */
+function CommandPalette({ open, onClose, goTab, openPatient, startTour, switchRole, role }) {
+  const [q, setQ] = useState("");
+  const [patients, setPatients] = useState([]);
+  const [sel, setSel] = useState(0);
+  const inputRef = useRef(null);
+
+  useEffect(() => {
+    if (open) {
+      setQ("");
+      setPatients([]);
+      setSel(0);
+      setTimeout(() => inputRef.current?.focus(), 30);
+    }
+  }, [open]);
+
+  // debounced patient search
+  useEffect(() => {
+    if (!open || q.trim().length < 1) {
+      setPatients([]);
+      return;
+    }
+    let alive = true;
+    const t = setTimeout(() => {
+      api(`/patients/search?q=${encodeURIComponent(q.trim())}`)
+        .then((r) => alive && setPatients(r.results || []))
+        .catch(() => alive && setPatients([]));
+    }, 150);
+    return () => {
+      alive = false;
+      clearTimeout(t);
+    };
+  }, [q, open]);
+
+  if (!open) return null;
+
+  const actions = [
+    { id: "worklist", label: "Go to Worklist", hint: "prioritized call list", run: () => goTab("Worklist") },
+    { id: "discharge", label: "Go to Discharge", hint: "instructions & tasks", run: () => goTab("Discharge") },
+    { id: "duel", label: "Go to Duel", hint: "human vs optimizer", run: () => goTab("Duel") },
+    { id: "ops", label: "Go to Ops", hint: "dashboard & replay", run: () => goTab("Ops") },
+    { id: "tour", label: "Start the guided tour", hint: "discharge day, 8 stops", run: startTour },
+    {
+      id: "role",
+      label: `Switch role to ${role === "clinician" ? "coordinator" : "clinician"}`,
+      hint: "demo-only role switch",
+      run: () => switchRole(role === "clinician" ? "coordinator" : "clinician"),
+    },
+    {
+      id: "docs",
+      label: "Open API docs (Swagger)",
+      hint: "GET /docs",
+      run: () => window.open(`${API}/docs`, "_blank"),
+    },
+  ];
+
+  const needle = q.trim().toLowerCase();
+  const items = [
+    ...actions.filter((a) => !needle || a.label.toLowerCase().includes(needle)),
+    ...patients.slice(0, 6).map((p) => ({
+      id: `p${p.id}`,
+      label: `Open patient #${p.patient_nbr}`,
+      hint: `${p.age} · ${p.specialty} · id ${p.id}`,
+      run: () => openPatient(p.id),
+    })),
+  ];
+  const safeSel = Math.min(sel, Math.max(items.length - 1, 0));
+
+  const run = (it) => {
+    it.run();
+    onClose();
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-[90] bg-slate-900/40 backdrop-blur-[2px] flex items-start justify-center pt-[12vh] px-4"
+      onMouseDown={onClose}
+    >
+      <div
+        className="w-full max-w-xl bg-white rounded-2xl card-shadow-lg border border-slate-200 overflow-hidden"
+        onMouseDown={(e) => e.stopPropagation()}
+        role="dialog"
+        aria-label="Command palette"
+      >
+        <div className="flex items-center gap-2 px-4 border-b border-slate-100">
+          <Search className="h-4 w-4 text-slate-400 shrink-0" />
+          <input
+            ref={inputRef}
+            value={q}
+            onChange={(e) => {
+              setQ(e.target.value);
+              setSel(0);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") onClose();
+              else if (e.key === "ArrowDown") {
+                e.preventDefault();
+                setSel((s) => (s + 1) % Math.max(items.length, 1));
+              } else if (e.key === "ArrowUp") {
+                e.preventDefault();
+                setSel((s) => (s - 1 + items.length) % Math.max(items.length, 1));
+              } else if (e.key === "Enter" && items[safeSel]) {
+                run(items[safeSel]);
+              }
+            }}
+            placeholder="Search patients, jump to a page, run a command…"
+            className="flex-1 h-12 text-sm border-0 focus:outline-none placeholder:text-slate-400"
+            aria-label="Command palette input"
+          />
+          <kbd className="text-[10px] font-sans text-slate-400 border border-slate-200 rounded px-1.5 py-0.5">
+            esc
+          </kbd>
+        </div>
+        <div className="max-h-80 overflow-y-auto py-1">
+          {items.length === 0 && (
+            <div className="px-4 py-6 text-sm text-slate-400 text-center">
+              No matches for “{q}”.
+            </div>
+          )}
+          {items.map((it, n) => (
+            <button
+              key={it.id}
+              onMouseEnter={() => setSel(n)}
+              onClick={() => run(it)}
+              className={`w-full text-left px-4 py-2.5 flex items-center gap-3 text-sm ${
+                n === safeSel ? "bg-primary-50" : "hover:bg-slate-50"
+              }`}
+            >
+              <span className="font-medium text-slate-800">{it.label}</span>
+              <span className="text-xs text-slate-400 ml-auto">{it.hint}</span>
+            </button>
+          ))}
+        </div>
+        <div className="px-4 py-2 border-t border-slate-100 text-[11px] text-slate-400 flex gap-4">
+          <span>↑↓ navigate</span>
+          <span>↵ open</span>
+          <span>esc close</span>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ #
    Shell
    ------------------------------------------------------------------ */
 export default function App() {
@@ -407,12 +748,28 @@ export default function App() {
   const [route, setRoute] = useState(parseHash);
   const [meta, setMeta] = useState(null);
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [tourOpen, setTourOpen] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
 
   useEffect(() => {
     api("/meta").then(setMeta).catch(() => {});
     const onHash = () => setRoute(parseHash());
     window.addEventListener("hashchange", onHash);
     return () => window.removeEventListener("hashchange", onHash);
+  }, []);
+
+  // ⌘K / Ctrl-K toggles the command palette (P2-15)
+  useEffect(() => {
+    const onKey = (e) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setPaletteOpen((o) => !o);
+      } else if (e.key === "Escape") {
+        setPaletteOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
   }, []);
 
   const switchRole = (r) => {
@@ -488,6 +845,17 @@ export default function App() {
               </button>
             );
           })}
+
+          {/* P0-1 — guided story tour */}
+          <button
+            onClick={() => setTourOpen(true)}
+            title="8-stop guided walkthrough of the whole product"
+            className="w-full flex items-center gap-3 rounded-lg px-3 py-2.5 text-sm font-medium transition-all mt-2 bg-white/10 text-white hover:bg-white/20"
+          >
+            <Play className="h-4 w-4 shrink-0" />
+            Guided tour
+            <span className="ml-auto text-[11px] text-indigo-200/70">8 stops</span>
+          </button>
         </nav>
 
         <div className="p-4 border-t border-white/10 space-y-3">
@@ -536,6 +904,19 @@ export default function App() {
           </button>
 
           <PatientSearch onOpen={openPatient} />
+
+          {/* P2-15 — command palette hint */}
+          <button
+            onClick={() => setPaletteOpen(true)}
+            title="Command palette (⌘K / Ctrl-K)"
+            className="hidden md:flex items-center gap-1.5 text-xs text-slate-500 border border-slate-200 rounded-lg px-2.5 py-1.5 bg-white hover:bg-slate-50 transition-colors shrink-0"
+          >
+            <Search className="h-3.5 w-3.5" />
+            <span className="hidden lg:inline">Search or jump to…</span>
+            <kbd className="font-sans text-[10px] border border-slate-200 rounded px-1 py-0.5 bg-slate-50">
+              ⌘K
+            </kbd>
+          </button>
 
           <div className="flex items-center gap-2 ml-auto">
             <Notifications
@@ -590,6 +971,7 @@ export default function App() {
             {tab === "Ops" && <Ops />}
           </ErrorBoundary>
 
+          {/* P2-13 — API docs are part of the honesty story */}
           <footer className="mt-8 border-t border-slate-200 pt-4 text-xs text-slate-600 space-y-1">
             <div className="font-semibold text-slate-800">
               {meta?.system_rule ||
@@ -604,11 +986,36 @@ export default function App() {
               <span className="font-mono">#/patient/12345</span>). The role switch
               is demo-only — the API trusts an{" "}
               <span className="font-mono">X-Role</span> header with no login
-              behind it; a real deployment authenticates.
+              behind it; a real deployment authenticates.{" "}
+              <a
+                href={`${API}/docs`}
+                target="_blank"
+                rel="noreferrer"
+                className="text-primary-700 font-medium hover:underline"
+              >
+                API docs (Swagger) →
+              </a>
             </div>
           </footer>
         </main>
       </div>
+
+      {/* P0-1 — guided tour overlay */}
+      {tourOpen && <GuidedTour onDone={() => setTourOpen(false)} />}
+
+      {/* P2-15 — ⌘K command palette */}
+      <CommandPalette
+        open={paletteOpen}
+        onClose={() => setPaletteOpen(false)}
+        goTab={goTab}
+        openPatient={openPatient}
+        startTour={() => {
+          setPaletteOpen(false);
+          setTourOpen(true);
+        }}
+        switchRole={switchRole}
+        role={role}
+      />
     </div>
   );
 }
