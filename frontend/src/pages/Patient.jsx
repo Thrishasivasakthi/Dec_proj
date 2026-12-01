@@ -4,6 +4,7 @@ import {
   AssumptionTag,
   Card,
   ErrorBox,
+  PageHeader,
   Spinner,
   StatusChip,
 } from "../components/bits.jsx";
@@ -47,7 +48,7 @@ function ConceptBars({ bars }) {
     <div className="grid md:grid-cols-2 gap-6">
       {group("Fixed (never an action)", fixed, "bg-slate-400",
         "History and context — cannot be changed this week.")}
-      {group("Modifiable (can be acted on)", mod, "bg-teal-600",
+      {group("Modifiable (can be acted on)", mod, "bg-primary-600",
         "Only these can make a patient eligible for an intervention.")}
     </div>
   );
@@ -55,6 +56,11 @@ function ConceptBars({ bars }) {
 
 function TimingStrip({ timing }) {
   const horizon = timing.horizon_days;
+  const items = timing.items || [];
+  const ROW = 22;
+  const TOP = 24;
+  // height fits every lane (the old fixed h-28 clipped the 5th and 6th rows)
+  const height = Math.max(112, TOP + (items.length - 1) * ROW + 26);
   const day = (d) => `${(d / horizon) * 100}%`;
   return (
     <div>
@@ -62,7 +68,10 @@ function TimingStrip({ timing }) {
         <span>day 0 — discharge ({timing.day_zero})</span>
         <span>day {horizon}</span>
       </div>
-      <div className="relative h-28 border border-slate-200 rounded bg-slate-50 overflow-hidden">
+      <div
+        className="relative border border-slate-200 rounded bg-slate-50 overflow-hidden"
+        style={{ height }}
+      >
         {/* shaded early-heavy readmission window (visual only) */}
         <div
           className="absolute inset-y-0 left-0 bg-rose-100/70 border-r border-rose-200"
@@ -83,24 +92,49 @@ function TimingStrip({ timing }) {
           />
         ))}
         {/* interventions drawn inside their timing windows */}
-        {timing.items.map((it, i) => (
-          <div
-            key={it.name}
-            className={`absolute h-5 rounded text-[10px] leading-5 px-1 truncate ${
-              it.selected
-                ? "bg-teal-600 text-white"
-                : "bg-white border border-slate-300 text-slate-600"
-            }`}
-            style={{
-              left: day(it.start_day),
-              width: day(Math.max(it.end_day - it.start_day, 0.5)),
-              top: 24 + i * 22,
-            }}
-            title={`${it.name}: days ${it.start_day}-${it.end_day} (${it.assumption_tag})`}
-          >
-            {it.name}
-          </div>
-        ))}
+        {items.map((it, i) => {
+          const span = Math.max(it.end_day - it.start_day, 0.5);
+          const pct = (span / horizon) * 100;
+          const top = TOP + i * ROW;
+          // a 2-3 day window is only ~10% of the strip: the label cannot fit
+          // inside without truncating, so draw the bar and label it beside it
+          const inside = pct >= 22;
+          return (
+            <React.Fragment key={it.name}>
+              <div
+                className={`absolute h-5 rounded ${
+                  it.selected
+                    ? "bg-primary-600"
+                    : "bg-white border border-slate-300"
+                }`}
+                style={{ left: day(it.start_day), width: `${pct}%`, top }}
+              />
+              <div
+                className={`absolute h-5 leading-5 text-[10px] px-1 truncate ${
+                  inside
+                    ? it.selected
+                      ? "text-white"
+                      : "text-slate-600"
+                    : it.selected
+                    ? "text-primary-700 font-medium"
+                    : "text-slate-700"
+                }`}
+                style={
+                  inside
+                    ? { left: day(it.start_day), width: `${pct}%`, top }
+                    : {
+                        left: `calc(${day(it.start_day)} + ${pct}% + 4px)`,
+                        top,
+                        maxWidth: `calc(100% - ${day(it.start_day)} - ${pct}% - 8px)`,
+                      }
+                }
+                title={`${it.name}: days ${it.start_day}-${it.end_day} (${it.assumption_tag})`}
+              >
+                {it.name}
+              </div>
+            </React.Fragment>
+          );
+        })}
       </div>
       <div className="text-[11px] text-slate-500 mt-1">
         Visual only — this strip never changes any risk number. Windows are
@@ -110,7 +144,7 @@ function TimingStrip({ timing }) {
   );
 }
 
-export default function Patient({ patientId, role, onBack }) {
+export default function Patient({ patientId, role, onBack, onSwitchRole }) {
   const [p, setP] = useState(null);
   const [error, setError] = useState(null);
   const [note, setNote] = useState("");
@@ -148,7 +182,7 @@ export default function Patient({ patientId, role, onBack }) {
   if (!p)
     return (
       <div className="space-y-3">
-        <button onClick={onBack} className="text-sm text-teal-700">
+        <button onClick={onBack} className="text-sm text-primary-600 font-medium">
           ← back to worklist
         </button>
         {error ? <ErrorBox message={error} /> : <Spinner label="Loading patient…" />}
@@ -160,18 +194,24 @@ export default function Patient({ patientId, role, onBack }) {
 
   return (
     <div className="space-y-4">
-      <div className="flex items-center gap-3">
-        <button onClick={onBack} className="text-sm text-teal-700">
-          ← back to worklist
-        </button>
-        <h1 className="text-lg font-semibold">Patient #{p.patient_nbr}</h1>
-        {p.plan && <StatusChip status={p.plan.status} />}
-        {pred?.high_risk && (
-          <span className="text-[11px] px-2 py-0.5 rounded-full bg-rose-50 text-rose-700 border border-rose-200">
-            high-risk flag
-          </span>
-        )}
-      </div>
+      <PageHeader
+        back={{ onClick: onBack, label: "← back to worklist" }}
+        title={`Patient #${p.patient_nbr}`}
+        description="Record, explanation, matched interventions, review and audit trail"
+        actions={
+          <div className="flex items-center gap-2">
+            {p.plan && <StatusChip status={p.plan.status} />}
+            {pred?.high_risk && (
+              <span className="text-[11px] px-2.5 py-1 rounded-full bg-red-50 text-red-700 font-medium">
+                high-risk flag
+              </span>
+            )}
+            <span className="text-[11px] px-2.5 py-1 rounded-full bg-slate-100 text-slate-600 font-medium">
+              id {p.patient_id}
+            </span>
+          </div>
+        }
+      />
 
       <ErrorBox message={error} />
 
@@ -286,7 +326,7 @@ export default function Patient({ patientId, role, onBack }) {
             {p.explanation.map((l, i) => (
               <li
                 key={i}
-                className="border-l-2 border-teal-600 pl-3 text-slate-700"
+                className="border-l-2 border-primary-600 pl-3 text-slate-700"
               >
                 {l.text}
               </li>
@@ -322,10 +362,10 @@ export default function Patient({ patientId, role, onBack }) {
               <tbody>
                 {p.matched_interventions.map((m) => (
                   <tr key={m.name} className="border-b border-slate-100">
-                    <td className={m.is_best ? "text-teal-800 font-medium" : ""}>
+                    <td className={m.is_best ? "text-primary-700 font-medium" : ""}>
                       {m.name}
                       {m.is_best && (
-                        <span className="ml-1 text-[10px] text-teal-600">best</span>
+                        <span className="ml-1 text-[10px] text-primary-600">best</span>
                       )}
                     </td>
                     <td className="text-slate-600">{m.target_concept}</td>
@@ -400,10 +440,20 @@ export default function Patient({ patientId, role, onBack }) {
                 </button>
               </div>
               {!canAct && (
-                <div className="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded px-2 py-1.5">
-                  {role === "coordinator"
-                    ? "Only a clinician can approve, edit or reject — switch role in the header."
-                    : "No plan exists for this patient."}
+                <div className="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded px-2 py-1.5 flex items-center justify-between gap-2">
+                  <span>
+                    {role === "coordinator"
+                      ? "Only a clinician can approve, edit or reject."
+                      : "No plan exists for this patient."}
+                  </span>
+                  {role === "coordinator" && onSwitchRole && (
+                    <button
+                      onClick={onSwitchRole}
+                      className="shrink-0 font-semibold underline hover:text-amber-900"
+                    >
+                      Switch to Clinician
+                    </button>
+                  )}
                 </div>
               )}
             </div>

@@ -94,7 +94,7 @@ class WorklistRow(BaseModel):
     action: InterventionOut | None        # matched action (best action / plan action)
     priority: float | None
     minutes: int | None
-    status: str                           # Pending/Approved/Edited/Rejected/Not flagged/No modifiable driver
+    status: str                           # Pending/Approved/Edited/Rejected/Below cutoff/No modifiable driver
     plan_id: int | None = None
     delta: int                            # risk_rank - caretrace_rank (positive = promoted)
     selected: bool                        # in this hour's optimizer selection
@@ -120,6 +120,7 @@ class WorklistOut(BaseModel):
     no_modifiable_driver: list[WorklistRow]
     unreviewed_flags: int
     comparison: list[ComparisonRow]       # risk-only vs CareTrace
+    replay_headline: dict[str, Any] | None = None   # 200-day replay evidence
     elapsed_ms: float
 
 

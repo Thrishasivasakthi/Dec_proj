@@ -48,11 +48,22 @@ def active_drugs(patient: dict) -> list[str]:
 def slot_values(patient: dict, intervention: dict | None, demo_date: date) -> dict:
     """Compute every slot from the patient record. A value of None means
     'cannot be filled from the record' and will leave the placeholder
-    behind -> verified=False."""
+    behind -> verified=False.
+
+    FOLLOWUP_DATE is the day the matched intervention is due (day 0 +
+    window start), so the printed instructions, the timing strip, the task
+    list and the reminder texts all state the same date. Only when there is
+    no intervention window do we fall back to day 0 + 2.
+    """
     drugs = active_drugs(patient)
+    start = (intervention or {}).get("window_start_day")
+    try:
+        offset = int(start)
+    except (TypeError, ValueError):
+        offset = 2
     return {
         "DRUG_1": drugs[0] if drugs else None,
-        "FOLLOWUP_DATE": (demo_date + timedelta(days=2)).isoformat() if demo_date else None,
+        "FOLLOWUP_DATE": (demo_date + timedelta(days=offset)).isoformat() if demo_date else None,
         "INTERVENTION": intervention["name"] if intervention else None,
     }
 
@@ -145,20 +156,36 @@ def llm_raw_text(slots: dict) -> str | None:
 
 def validate_llm_text(text: str) -> bool:
     """Reject anything that invents a slot, hides a number, or names a drug."""
+    return not explain_llm_text(text)
+
+
+def explain_llm_text(text: str) -> list[str]:
+    """Same rules as validate_llm_text, but returns the human-readable
+    violations. Empty list == accepted. Used by the guardrail demo so a
+    judge can see exactly WHY an LLM sentence was thrown away."""
     if not text:
-        return False
+        return ["empty output"]
+    reasons: list[str] = []
     found = set(_PLACEHOLDER_RE.findall(text))
-    if not found.issubset(set(ALLOWED_SLOTS)):
-        return False                             # invented slot such as {DOSE_1}
-    if found != set(ALLOWED_SLOTS):
-        return False                             # a required slot is missing
+    invented = found - set(ALLOWED_SLOTS)
+    if invented:
+        reasons.append(
+            "invented slot(s): " + ", ".join("{" + s + "}" for s in sorted(invented))
+        )
+    missing = set(ALLOWED_SLOTS) - found
+    if missing:
+        reasons.append(
+            "required slot(s) left unfilled: "
+            + ", ".join("{" + s + "}" for s in sorted(missing))
+        )
     without_slots = _PLACEHOLDER_RE.sub(" ", text)
     if _DIGIT_RE.search(without_slots):
-        return False                             # the LLM wrote a number/date
+        reasons.append("wrote a number or date itself (code must fill that)")
     lowered = without_slots.lower()
-    if any(drug in lowered for drug in F.DRUG_COLUMNS):
-        return False                             # the LLM wrote a drug name
-    return True
+    hits = [d for d in F.DRUG_COLUMNS if d in lowered]
+    if hits:
+        reasons.append("named a drug: " + ", ".join(sorted(hits)))
+    return reasons
 
 
 # --------------------------------------------------------------------- #

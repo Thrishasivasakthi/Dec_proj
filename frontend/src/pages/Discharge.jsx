@@ -1,6 +1,13 @@
 import React, { useEffect, useState } from "react";
 import { api } from "../api.js";
-import { Card, ErrorBox, Spinner, StatusChip, AssumptionTag } from "../components/bits.jsx";
+import {
+  AssumptionTag,
+  Card,
+  ErrorBox,
+  PageHeader,
+  Spinner,
+  StatusChip,
+} from "../components/bits.jsx";
 
 const TASK_STATUSES = ["Due", "Done", "Missed", "Escalated"];
 
@@ -109,8 +116,13 @@ export default function Discharge({ role, onOpenPatient }) {
   return (
     <div className="space-y-4">
       <ErrorBox message={error} />
+      <PageHeader
+        title="Discharge & follow-up"
+        description="Plain-language instructions, regional translation, simulated reminders, check-in chat and the clinician escalation queue"
+      />
+
       {flash && (
-        <div className="text-xs text-emerald-700 bg-emerald-50 border border-emerald-200 rounded px-3 py-1.5 w-fit">
+        <div className="text-xs text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-1.5 w-fit font-medium">
           ✓ {flash} (logged in audit)
         </div>
       )}
@@ -131,7 +143,7 @@ export default function Discharge({ role, onOpenPatient }) {
           </select>
           <button
             onClick={() => patientId && onOpenPatient(patientId)}
-            className="text-xs text-teal-700"
+            className="text-xs text-primary-600 font-medium hover:underline"
           >
             open full patient page →
           </button>
@@ -142,9 +154,9 @@ export default function Discharge({ role, onOpenPatient }) {
             <button
               key={v}
               onClick={() => setView(v)}
-              className={`px-3 py-1.5 rounded-md text-sm capitalize ${
+              className={`px-3 py-1.5 rounded-md text-sm capitalize font-medium ${
                 view === v
-                  ? "bg-teal-700 text-white"
+                  ? "bg-primary text-white shadow-sm"
                   : "bg-slate-100 text-slate-600 hover:bg-slate-200"
               }`}
             >
@@ -281,7 +293,7 @@ export default function Discharge({ role, onOpenPatient }) {
               <button
                 onClick={sendChat}
                 disabled={chatBusy || !chatInput.trim()}
-                className="px-4 py-2 rounded-md bg-teal-700 text-white text-sm disabled:opacity-40"
+                className="px-4 py-2 rounded-lg bg-primary text-white text-sm font-medium disabled:opacity-40 hover:bg-primary-700"
               >
                 Send
               </button>

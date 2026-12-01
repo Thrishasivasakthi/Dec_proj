@@ -43,7 +43,20 @@ SEED = 2025
 POLICIES = ("chronological", "raw_risk", "caretrace", "human")
 
 
+_TEST_ROWS_CACHE: list[dict] | None = None
+
+
 def load_test_rows() -> list[dict]:
+    """Load test-split rows once and reuse them.
+
+    The raw dataset (19 MB CSV) plus `prepare()` cost ~4.5 s; /duel/session and
+    /duel/score both need these rows on every request, so the result is cached
+    for the process lifetime. Artifacts are static once `make train` has run.
+    """
+    global _TEST_ROWS_CACHE
+    if _TEST_ROWS_CACHE is not None:
+        return _TEST_ROWS_CACHE
+
     z = np.load(ARTIFACTS / "shap_test.npz", allow_pickle=True)
     feature_names = list(z["feature_names"])
     shap_values = z["shap"].astype("float64")
@@ -69,6 +82,7 @@ def load_test_rows() -> list[dict]:
             "y_true": int(y_true[i]),
             "concept_shap": {c: float(grouped[i, j]) for j, c in enumerate(concept_names)},
         })
+    _TEST_ROWS_CACHE = rows
     return rows
 
 

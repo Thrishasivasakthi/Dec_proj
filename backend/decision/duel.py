@@ -7,14 +7,32 @@ from __future__ import annotations
 
 from backend.decision import optimizer as opt
 from backend.decision.catalog import mid_effect
+from backend.ml.concepts import MODIFIABLE
 
 DUEL_SEED = 2042
 N_PATIENTS = 15
 
 
+_SESSION_CACHE: dict[tuple, list[dict]] = {}
+
+
 def pick_session(rows: list[dict], catalog: list[dict]) -> list[dict]:
-    """Fixed 15 patients from the test rows that have an eligible action."""
+    """Fixed 15 patients from the test rows that have an eligible action.
+
+    Deterministic given (rows, catalog), so the result is memoized; the
+    original build cost ~0.6 s per request on every /duel call.
+    """
     import numpy as np
+
+    key = (
+        len(rows),
+        len(catalog),
+        rows[0]["patient_nbr"] if rows else 0,
+        rows[-1]["patient_nbr"] if rows else 0,
+    )
+    cached = _SESSION_CACHE.get(key)
+    if cached is not None:
+        return [dict(p) for p in cached]
 
     # deterministic: eligible patients sorted by patient_nbr, seeded sample
     eligible = []
@@ -29,20 +47,40 @@ def pick_session(rows: list[dict], catalog: list[dict]) -> list[dict]:
     out = []
     for i in sorted(int(x) for x in idx):
         r, ba = eligible[i]
+        drivers, fixed = split_drivers(r["concept_shap"])
         out.append({
             "patient_nbr": r["patient_nbr"],
             "age": r.get("age", "?"),
-            "top_drivers": [c for c, _ in opt_top_drivers(r["concept_shap"], 3)],
+            "top_drivers": drivers,       # modifiable only - see split_drivers
+            "fixed_drivers": fixed,       # greyed-out context in the UI
             "action": ba["action"]["name"],
             "minutes": int(ba["action"]["minutes"]),
             "y_true": int(r["y_true"]),     # only used server-side at score time
             "risk": float(r["risk"]),       # only used server-side at score time
             "mid_effect": mid_effect(ba["action"]),
         })
-    return out
+    _SESSION_CACHE[key] = out
+    return [dict(p) for p in out]
+
+
+def split_drivers(concept_shap: dict, k: int = 3) -> tuple[list[str], list[str]]:
+    """(modifiable drivers, fixed context) for the duel cards.
+
+    The duel used to show the raw top-3 concepts, which in practice are the
+    FIXED ones (Demographics, Prior use, Stay severity, Admission context).
+    That contradicts the system rule: fixed concepts are what makes a patient
+    eligible at all - they never rank one call above another. The cards now
+    show only modifiable drivers, with the fixed concepts as greyed context.
+    """
+    pos = [(c, float(v)) for c, v in concept_shap.items() if v > 0]
+    mod = sorted(((c, v) for c, v in pos if c in MODIFIABLE), key=lambda kv: -kv[1])
+    fix = sorted(((c, v) for c, v in pos if c not in MODIFIABLE), key=lambda kv: -kv[1])
+    return [c for c, _ in mod[:k]], [c for c, _ in fix[:2]]
 
 
 def opt_top_drivers(concept_shap: dict, k: int) -> list[tuple[str, float]]:
+    """All positive concepts by magnitude (fixed ones included) - kept for
+    callers that want raw ranking; the duel uses split_drivers()."""
     items = [(c, float(v)) for c, v in concept_shap.items() if v > 0]
     items.sort(key=lambda kv: -kv[1])
     return items[:k]

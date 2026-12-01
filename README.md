@@ -19,9 +19,9 @@ phrases discharge text, and a clinician who approves every flag.
 - **GNU Make** (Windows: install GnuWin32 Make; on a fresh PowerShell refresh PATH:
   `$env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')`)
 - **The dataset file** `data/diabetic_data.csv` (UCI Diabetes 130-US Hospitals, 101,766 rows).
-  This repo does not ship it; place it at `<repo>/data/diabetic_data.csv` before
-  running `make train`. Do not substitute another file (the code assumes these
-  columns).
+  This file is committed so the repo runs out of the box; place it at
+  `<repo>/data/diabetic_data.csv` if it is ever removed. Do not substitute
+  another file (the code assumes these columns).
 - Optional: `ANTHROPIC_API_KEY` to enable the LLM discharge-text path. The app
   runs fully offline without it (fixed-template fallback).
 
@@ -49,6 +49,20 @@ make ui       # frontend production build
 Then open **http://localhost:5173** — the role switcher in the header toggles
 between `coordinator` (view + task updates only) and `clinician` (approve / edit
 reject).
+
+Notes for anyone poking at the demo:
+
+- **Deep links work.** Every screen has a hash route, so you can send a judge
+  straight to a view and the browser Back button behaves: `#/worklist`,
+  `#/discharge`, `#/duel`, `#/ops`, `#/patient/<id>`.
+- **`GET /health`** returns `{"status": "ok"}` for smoke scripts; **`GET /meta`**
+  returns the system rule and the honesty notes.
+- The role switch is **client-side only** (the API reads an `X-Role` header) —
+  there is no login behind it. Real deployments would authenticate; the footer
+  says so too.
+- Dates in the UI are relative to `DEMO_DATE` (today): the timing strip, the task
+  due dates and the printed follow-up date are all derived from the same
+  intervention window, so they always agree.
 
 ---
 
@@ -87,9 +101,10 @@ The loud-warning logic stays and now fires only if CareTrace actually loses.
 
 - 37 of 60 patients have an eligible action; **23 are below the line** with no
   modifiable driver (they are not "safe" — the catalog just can't act on them).
-- CareTrace selects **12 patients, exactly 240 minutes**, in ~15 ms.
-- Same-day comparison vs risk-only is a tie on this one cohort (1 reached each) —
-  the 200-day replay above is the real comparison.
+- CareTrace selects **11 patients, exactly 240 minutes**, in ~30 ms.
+- Same-day comparison vs risk-only: CareTrace reaches **1** readmission vs
+  **0** for risk-only on this one cohort — a single-cohort sample, so the
+  200-day replay above is the real comparison.
 - Seed: 11 plans (4 pre-approved, 7 pending), 8 tasks, 23 audit rows.
 
 ### Lookalikes (train split, NearestNeighbors k=50)
@@ -197,13 +212,17 @@ required — every LLM path has a no-LLM fallback.**
   from the modelling cohort. Note: in this dataset codes 13/14 still show small
   readmission rates (4.8%/6.5%) — the exclusion set follows the project spec
   and is documented, not tuned.
-- **The replay warning is real:** CareTrace does not beat raw risk on metric 2
-  here. The app shows that banner rather than hiding it.
+- **The replay is honest about uncertainty:** CareTrace beats raw risk on both
+  metrics (1.53 vs 1.35 readmissions reached, 0.25 vs 0.23 expected avoided,
+  mean over 200 days) and the loud warning banner is currently off. But the
+  p10–p90 ranges overlap heavily (0.0–3.0 vs 0.0–2.1), so this is a direction,
+  not a proven effect. The warning logic stays in the code and prints the banner
+  the moment CareTrace loses.
 
 ## Tests
 
 ```bash
-make test     # 16 passed
+make test     # 20 passed
 ```
 
 Covers: patient-level split has no overlap · `readmitted` never appears in

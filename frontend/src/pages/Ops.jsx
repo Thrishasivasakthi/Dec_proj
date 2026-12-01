@@ -10,9 +10,18 @@ import {
   YAxis,
 } from "recharts";
 import { api, pct } from "../api.js";
-import { AssumptionTag, Card, ErrorBox, Spinner, Stat } from "../components/bits.jsx";
+import {
+  AssumptionTag,
+  Card,
+  ErrorBox,
+  MetricCard,
+  PageHeader,
+  Spinner,
+  Stat,
+} from "../components/bits.jsx";
+import { Activity, AlertTriangle, Bed, TrendingUp } from "lucide-react";
 
-const TEAL = "#0f766e";
+const TEAL = "#1e3a5f";   // CareTrace policy = navy primary
 const SLATE = "#94a3b8";
 
 function RateChart({ data, color }) {
@@ -113,23 +122,59 @@ export default function Ops() {
     <div className="space-y-4">
       <ErrorBox message={error} />
 
+      <PageHeader
+        title="Operations dashboard"
+        description="Model card, department readmission rates, 200-day replay, fairness and bed-day impact"
+        actions={
+          <button
+            onClick={resetDemo}
+            disabled={resetting}
+            className="text-sm font-medium border border-slate-300 rounded-lg px-3 py-2 bg-white hover:bg-slate-50 disabled:opacity-40"
+          >
+            {resetting ? "resetting…" : "Reset demo"}
+          </button>
+        }
+      />
+
+      {/* ------------------------------------------------ KPI tiles */}
+      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+        <MetricCard
+          title="ROC-AUC"
+          value={m.roc_auc.toFixed(3)}
+          icon={Activity}
+          subtitle="untuned XGBoost, held-out split"
+        />
+        <MetricCard
+          title="Top-20% capture"
+          value={pct(m.top20_capture, 1)}
+          icon={TrendingUp}
+          variant="success"
+          subtitle="true readmissions in the riskiest fifth"
+        />
+        <MetricCard
+          title="Flagged for review"
+          value={m.n_high_risk_test.toLocaleString()}
+          icon={AlertTriangle}
+          variant="warning"
+          subtitle={`${pct(m.high_risk_cutoff, 2)} cutoff · ties → >20% of rows`}
+        />
+        <MetricCard
+          title="Bed-days freed"
+          value={ops.bed_days_freed ?? "—"}
+          icon={Bed}
+          variant="accent"
+          subtitle={ops.bed_days_note || "assumption, not a prediction"}
+        />
+      </div>
+
       {/* ------------------------------------------------ model card */}
       <Card
         title="Model card (held-out test split)"
         right={
-          <div className="flex items-center gap-2">
-            <button
-              onClick={resetDemo}
-              disabled={resetting}
-              className="text-xs border border-slate-300 rounded px-2 py-1 hover:bg-slate-50 disabled:opacity-40"
-            >
-              {resetting ? "resetting…" : "Reset demo"}
-            </button>
-            <span className="text-xs text-slate-500">
-              {m.dataset?.patients?.toLocaleString()} patients ·{" "}
-              {m.n_features} features · seed {m.seed}
-            </span>
-          </div>
+          <span className="text-xs text-slate-500">
+            {m.dataset?.patients?.toLocaleString()} patients ·{" "}
+            {m.n_features} features · seed {m.seed}
+          </span>
         }
       >
         <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
@@ -140,7 +185,7 @@ export default function Ops() {
             label="Top-20% capture"
             value={pct(m.top20_capture, 1)}
             sub="true readmissions in top 20% by risk"
-            accent="text-teal-800"
+            accent="text-primary-700"
           />
           <Stat
             label="High-risk cutoff"
@@ -326,7 +371,7 @@ export default function Ops() {
 
       <div className="grid lg:grid-cols-3 gap-4">
         <Card title="Bed-days freed">
-          <div className="text-3xl font-semibold text-teal-800">
+          <div className="text-3xl font-bold text-primary-700">
             {ops.bed_days_freed ?? "—"}
           </div>
           <div className="text-xs text-slate-500 mt-1">

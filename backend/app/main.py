@@ -17,7 +17,8 @@ from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from sqlalchemy import desc, func, select
+from pydantic import BaseModel
+from sqlalchemy import String, desc, func, or_, select
 from sqlalchemy.orm import Session
 
 from backend.app import schemas as S
@@ -40,12 +41,15 @@ ARTIFACTS = Path(__file__).resolve().parents[2] / "artifacts"
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     init_db()
+    _realign_task_dates()                 # due dates must match today's DEMO_DATE
     with _session_scope() as db:
         seed_catalog(db)
     import os as _os
     if not _os.getenv("CARETRACE_NO_WARM"):      # tests skip the slow warm-up
         thread = threading.Thread(target=_warm_lookalikes, daemon=True)
         thread.start()
+        thread2 = threading.Thread(target=_warm_insights, daemon=True)
+        thread2.start()
     yield
 
 
@@ -65,11 +69,70 @@ class _session_scope:
 
 def _warm_lookalikes() -> None:
     try:
+        from backend.decision.replay import load_test_rows
         from backend.ml import lookalike
 
         lookalike._build()
+        rows = load_test_rows()      # caches the ~4.5 s test-row load
+        with _session_scope() as db:
+            _department_aggregates(db)         # caches /ops roll-ups
+            from backend.decision.duel import pick_session
+
+            pick_session(rows, get_catalog(db))  # caches the fixed duel set
     except Exception:                       # never block startup on this
         pass
+
+
+def _warm_insights() -> None:
+    """Warm the what-if re-scorer and the model-rigor comparison so the
+    first judge click on either screen is instant. Never blocks startup."""
+    try:
+        from backend.ml import counterfactual as cfx
+
+        cfx.warm()
+    except Exception:
+        pass
+    try:
+        from backend.ml import rigor as rigor_mod
+
+        rigor_mod.warm()
+    except Exception:
+        pass
+
+
+def _realign_task_dates() -> None:
+    """Keep stored task due dates consistent with today's DEMO_DATE.
+
+    Tasks are written by `make seed` using whatever DEMO_DATE was that day,
+    but DEMO_DATE is `date.today()` when the server starts. On any later day
+    the stored due dates silently disagree with the timing strip and the
+    intervention window shown in the UI (e.g. a d3-d10 task due on day 0).
+    Re-derive every task's due date from its intervention window so the two
+    surfaces always agree. Idempotent; only writes when something moved.
+    """
+    with _session_scope() as db:
+        changed = 0
+        for t in db.scalars(select(Task)).all():
+            plan, iv = t.plan, t.plan.intervention if t.plan else None
+            if iv is None:
+                continue
+            if t.title == iv.name:
+                expected = DEMO_DATE + timedelta(days=iv.window_start_day)
+            elif t.title == f"Confirm {iv.name} completed":
+                expected = DEMO_DATE + timedelta(days=iv.window_end_day)
+            else:
+                continue
+            if t.due_date != expected:
+                write_audit(
+                    db, role="system", actor="date-realign", patient_id=t.patient_id,
+                    entity="task", entity_id=t.id, field="due_date",
+                    old_value=str(t.due_date), new_value=str(expected),
+                    note="realigned to DEMO_DATE + intervention window",
+                )
+                t.due_date = expected
+                changed += 1
+        if changed:
+            db.commit()
 
 
 app = FastAPI(title="CareTrace", version="1.0", lifespan=lifespan)
@@ -248,6 +311,7 @@ def duel_session(db: Session = Depends(get_db)) -> dict:
             "patient_nbr": s["patient_nbr"],
             "age": ages.get(s["patient_nbr"], "?"),
             "top_drivers": s["top_drivers"],
+            "fixed_drivers": s.get("fixed_drivers", []),
             "action": s["action"],
             "minutes": s["minutes"],
         })
@@ -408,6 +472,12 @@ def demo_reset() -> dict:
     seed_mod.main()
     return {"ok": True, "message": "demo state restored"}
 
+@app.get("/health")
+def health() -> dict:
+    """Liveness probe for scripts and judges (`curl /health`)."""
+    return {"status": "ok", "service": "caretrace", "version": app.version}
+
+
 @app.get("/meta", response_model=S.MetaOut)
 def meta():
     return {
@@ -487,7 +557,7 @@ def worklist(
         elif driver is None:
             status = "No modifiable driver"
         else:
-            status = "Not flagged"
+            status = "Below cutoff"
 
         row = {
             "patient_id": p.id,
@@ -583,7 +653,47 @@ def worklist(
         "no_modifiable_driver": no_driver,
         "unreviewed_flags": unreviewed,
         "comparison": comparison,
+        "replay_headline": _replay_headline(),
         "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
+    }
+
+
+# --------------------------------------------------------------------- #
+# patient search (header lookup box)
+# --------------------------------------------------------------------- #
+
+@app.get("/patients/search")
+def search_patients(q: str = Query(min_length=1, max_length=24),
+                    db: Session = Depends(get_db)) -> dict:
+    """Find a scored patient by internal id or patient_nbr.
+
+    Only patients with a model prediction are returned: a record without a
+    score has nothing to show on the patient page. Digits match id exactly
+    or patient_nbr by prefix.
+    """
+    digits = "".join(ch for ch in q if ch.isdigit())
+    stmt = (
+        select(Patient.id, Patient.patient_nbr, Patient.age,
+               Patient.medical_specialty)
+        .join(Prediction, Prediction.patient_id == Patient.id)
+        .order_by(Patient.id)
+        .limit(8)
+    )
+    if digits:
+        stmt = stmt.where(or_(
+            Patient.id == int(digits),
+            func.cast(Patient.patient_nbr, String).like(f"{digits}%"),
+        ))
+    else:
+        # non-digit input can never match an id or a patient_nbr
+        stmt = stmt.where(func.cast(Patient.patient_nbr, String).like("-1"))
+    rows = db.execute(stmt).all()
+    return {
+        "results": [
+            {"id": int(r[0]), "patient_nbr": int(r[1]), "age": r[2],
+             "specialty": r[3] or "Unknown"}
+            for r in rows
+        ]
     }
 
 
@@ -740,6 +850,37 @@ def _metrics() -> dict:
         return {}
 
 
+_REPLAY_HEADLINE_CACHE: dict | None = None
+
+
+def _replay_headline() -> dict | None:
+    """Compact 200-day replay numbers for the worklist hero.
+
+    The full replay is the strongest evidence in the app; the 1-vs-0 live
+    same-day comparison is the weakest. This surfaces the strong number
+    where a judge looks first. Cached: replay.json is static per run.
+    """
+    global _REPLAY_HEADLINE_CACHE
+    if _REPLAY_HEADLINE_CACHE is not None:
+        return _REPLAY_HEADLINE_CACHE
+    try:
+        replay = json.loads((ARTIFACTS / "replay.json").read_text())
+        pol = replay["policies"]
+        out = {
+            "days": replay.get("days"),
+            "test_population": replay.get("test_population"),
+            "caretrace_reached": pol["caretrace"]["readmissions_reached"],
+            "raw_risk_reached": pol["raw_risk"]["readmissions_reached"],
+            "caretrace_avoided": pol["caretrace"]["expected_avoided_readmissions"],
+            "raw_risk_avoided": pol["raw_risk"]["expected_avoided_readmissions"],
+            "label": "200-day replay on the held-out test split",
+        }
+        _REPLAY_HEADLINE_CACHE = out
+        return out
+    except Exception:
+        return None
+
+
 def _lookalike(patient_nbr: int) -> dict | None:
     try:
         from backend.ml import lookalike
@@ -884,6 +1025,54 @@ def _department(specialty: str | None) -> str:
     return DEPARTMENT_BY_SPECIALTY.get(specialty, "Other specialty")
 
 
+# Patient rows come from the committed dataset and only change on reseed, so
+# the department/diagnosis roll-ups are memoized per row count (they were
+# ~350 ms per /ops call even as SQL GROUP BY).
+_AGG_CACHE: dict[int, tuple[dict, dict, float]] = {}
+
+
+def _department_aggregates(db: Session) -> tuple[dict, dict, float]:
+    n_rows = int(db.scalar(select(func.count()).select_from(Patient)) or 0)
+    hit = _AGG_CACHE.get(n_rows)
+    if hit is not None:
+        return hit
+
+    by_dept: dict[str, list[int]] = {}
+    by_group: dict[str, list[int]] = {}
+    stays_total: float = 0.0
+    stays_n: int = 0
+
+    for specialty, n, y, stay in db.execute(
+        select(
+            Patient.medical_specialty,
+            func.count(),
+            func.coalesce(func.sum(Patient.readmitted_30d), 0),
+            func.coalesce(func.avg(Patient.time_in_hospital), 0.0),
+        ).group_by(Patient.medical_specialty)
+    ).all():
+        d = _department(specialty)
+        acc = by_dept.setdefault(d, [0, 0])
+        acc[0] += int(n)
+        acc[1] += int(y)
+        stays_total += float(stay) * int(n)
+        stays_n += int(n)
+
+    for group, n, y in db.execute(
+        select(
+            Patient.diag_group,
+            func.count(),
+            func.coalesce(func.sum(Patient.readmitted_30d), 0),
+        ).group_by(Patient.diag_group)
+    ).all():
+        acc = by_group.setdefault(group or "Other/Unknown", [0, 0])
+        acc[0] += int(n)
+        acc[1] += int(y)
+
+    out = (by_dept, by_group, (stays_total / stays_n) if stays_n else 0.0)
+    _AGG_CACHE[n_rows] = out
+    return out
+
+
 @app.get("/ops", response_model=S.OpsOut)
 def ops(db: Session = Depends(get_db)):
     metrics = _metrics()
@@ -897,22 +1086,7 @@ def ops(db: Session = Depends(get_db)):
     except Exception:
         fairness = None
 
-    by_dept: dict[str, list[int]] = {}
-    by_group: dict[str, list[int]] = {}
-    stays: list[int] = []
-    for specialty, y, stay in db.execute(
-        select(Patient.medical_specialty, Patient.readmitted_30d, Patient.time_in_hospital)
-    ).all():
-        d = _department(specialty)
-        acc = by_dept.setdefault(d, [0, 0])
-        acc[0] += 1
-        acc[1] += int(y)
-        stays.append(int(stay))
-
-    for group, y in db.execute(select(Patient.diag_group, Patient.readmitted_30d)).all():
-        acc = by_group.setdefault(group or "Other/Unknown", [0, 0])
-        acc[0] += 1
-        acc[1] += int(y)
+    by_dept, by_group, avg_stay = _department_aggregates(db)
 
     def rates(by: dict[str, list[int]]) -> list[dict]:
         out = [
@@ -923,7 +1097,6 @@ def ops(db: Session = Depends(get_db)):
         out.sort(key=lambda r: (-r["rate"], r["name"]))
         return out
 
-    avg_stay = sum(stays) / len(stays) if stays else 0.0
     avoided = None
     if replay:
         avoided = replay["policies"]["caretrace"]["expected_avoided_readmissions"]["mean"]
@@ -993,4 +1166,389 @@ def discharge(patient_id: int, db: Session = Depends(get_db),
         "tasks": [task_dict(t) for t in tasks],
         "reminders": reminders,
         "demo_date": DEMO_DATE,
+    }
+
+
+# --------------------------------------------------------------------- #
+# what-if: real model re-score of a modified record (counterfactual)
+# --------------------------------------------------------------------- #
+
+@app.get("/patient/{patient_id}/whatif")
+def whatif_describe(patient_id: int, db: Session = Depends(get_db)):
+    """Baseline risk + the modifiable knobs (current values, bounds, options)."""
+    p = get_or_404(db, Patient, patient_id)
+    try:
+        from backend.ml import counterfactual as cfx
+
+        return cfx.describe(p.patient_nbr)
+    except KeyError:
+        raise HTTPException(404, "Patient is not in the scored dataset.")
+    except FileNotFoundError:
+        raise HTTPException(503, "Model artifacts missing. Run `make train`.")
+
+
+class WhatIfIn(BaseModel):
+    changes: dict[str, Any] = {}
+
+
+@app.post("/patient/{patient_id}/whatif")
+def whatif_rescore(patient_id: int, body: WhatIfIn, db: Session = Depends(get_db)):
+    """Apply validated changes to the real feature row and re-score with the
+    actual XGBoost + isotonic calibrator. A scenario, not a causal claim."""
+    p = get_or_404(db, Patient, patient_id)
+    try:
+        from backend.ml import counterfactual as cfx
+
+        return cfx.rescore(p.patient_nbr, body.changes or {})
+    except KeyError:
+        raise HTTPException(404, "Patient is not in the scored dataset.")
+    except FileNotFoundError:
+        raise HTTPException(503, "Model artifacts missing. Run `make train`.")
+
+
+# --------------------------------------------------------------------- #
+# lineage: raw CSV row -> features -> score -> flag -> plan -> audit
+# --------------------------------------------------------------------- #
+
+@app.get("/lineage/{patient_id}")
+def lineage(patient_id: int, db: Session = Depends(get_db)):
+    """One clickable chain showing exactly how this patient's number was
+    produced — the engineering-breadth screen (ingestion to audit log)."""
+    p = get_or_404(db, Patient, patient_id)
+    pr = db.scalar(select(Prediction).where(Prediction.patient_id == p.id))
+    plan = db.scalar(
+        select(Plan).where(Plan.patient_id == p.id).order_by(desc(Plan.id))
+    )
+    tasks = list(db.scalars(
+        select(Task).where(Task.patient_id == p.id).order_by(Task.due_date)
+    ).all())
+    audits = list(db.scalars(
+        select(AuditLog).where(AuditLog.patient_id == p.id)
+        .order_by(desc(AuditLog.created_at), desc(AuditLog.id)).limit(20)
+    ).all())
+    metrics = _metrics()
+    cutoff = float(metrics.get("high_risk_cutoff") or 0.0)
+
+    stages: list[dict] = []
+
+    # 1) ingestion ------------------------------------------------------- #
+    stages.append({
+        "id": "ingest", "title": "Ingest — UCI diabetic readmission CSV",
+        "status": "ok",
+        "rows": [
+            ["Source file", "data/diabetic_data.csv"],
+            ["Rows in file", f"{metrics.get('dataset', {}).get('rows', '?')}"],
+            ["This patient's encounter", str(p.encounter_id)],
+            ["patient_nbr", str(p.patient_nbr)],
+        ],
+        "note": "Identifiers are dropped before modelling; they are kept here "
+                "only to join the demo record back to the source row.",
+    })
+
+    # 2) exclusions + dedupe --------------------------------------------- #
+    disposition = int(p.discharge_disposition_id)
+    excluded_ids = metrics.get("dataset", {}).get("excluded_discharge_ids", [])
+    stages.append({
+        "id": "clean", "title": "Clean — exclusions & first encounter",
+        "status": "ok" if disposition not in excluded_ids else "skipped",
+        "rows": [
+            ["Expired/hospice disposition", "passed — eligible for readmission"
+             if disposition not in excluded_ids else "excluded"],
+            ["Encounter kept", "first encounter per patient"],
+            ["Label", "y = 1 iff readmitted within 30 days (never an input)"],
+        ],
+        "note": "Patients who cannot be readmitted (disposition "
+                f"{sorted(excluded_ids)}) are removed before the split.",
+    })
+
+    # 3) feature matrix --------------------------------------------------- #
+    feat_rows: list[list[str]] = []
+    try:
+        from backend.ml import counterfactual as cfx
+
+        ctx = cfx._ensure()
+        mask = ctx["df"]["patient_nbr"].to_numpy() == p.patient_nbr
+        if mask.any():
+            idx = ctx["df"].index[mask][0]
+            xrow = ctx["X"].loc[idx]
+            active = [c for c in xrow.index if float(xrow[c]) != 0.0]
+            feat_rows = [
+                ["Features in matrix", str(ctx["X"].shape[1])],
+                ["Active on this row", str(len(active))],
+            ]
+            feat_rows += [[c, ("%.4g" % float(xrow[c]))] for c in active[:14]]
+            if len(active) > 14:
+                feat_rows.append(["…", f"{len(active) - 14} more active features"])
+        else:
+            feat_rows = [["Row", "not found in the feature matrix"]]
+    except FileNotFoundError:
+        feat_rows = [["Model artifacts", "missing — run `make train`"]]
+
+    stages.append({
+        "id": "features", "title": "Features — 8 numeric + one-hot categoricals",
+        "status": "ok" if feat_rows and "not found" not in feat_rows[0][1] else "skipped",
+        "rows": feat_rows,
+        "note": "readmitted / weight / payer_code are on the forbidden list and "
+                "asserted out of the matrix at build time.",
+    })
+
+    # 4) score ------------------------------------------------------------ #
+    score_rows: list[list[str]] = []
+    if pr is not None:
+        score_rows = [
+            ["Model", "XGBoost (depth 4, 400 trees, fixed params)"],
+            ["Raw probability", f"{pr.risk_raw:.4f}"],
+            ["Isotonic calibration", "raw → calibrated risk"],
+            ["Calibrated risk", f"{pr.risk_calibrated:.4f}"],
+        ]
+    stages.append({
+        "id": "score", "title": "Score — XGBoost + isotonic calibration",
+        "status": "ok" if pr is not None else "skipped",
+        "rows": score_rows or [["Prediction", "none on record"]],
+        "note": "Calibration was fit on a separate split; ranking is unchanged "
+                "because isotonic is monotonic.",
+    })
+
+    # 5) explain ---------------------------------------------------------- #
+    if pr is not None and pr.concept_shap:
+        top = sorted(pr.concept_shap.items(), key=lambda kv: -abs(kv[1]))[:4]
+        expl_rows = [[c, f"{v:+.4f}"] for c, v in top]
+        expl_status = "ok"
+    else:
+        expl_rows, expl_status = [["SHAP", "none"]], "skipped"
+    stages.append({
+        "id": "explain", "title": "Explain — concept-level SHAP",
+        "status": expl_status, "rows": expl_rows,
+        "note": "SHAP explains the model on this record; it is not a cause.",
+    })
+
+    # 6) flag ------------------------------------------------------------- #
+    flag_rows: list[list[str]] = []
+    if pr is not None:
+        flag_rows = [
+            ["Cutoff (top-20% on test)", f"{cutoff:.4f}"],
+            ["This patient", f"{pr.risk_calibrated:.4f}"],
+            ["Flagged high-risk", "yes" if pr.high_risk else "no"],
+            ["In today's cohort", "yes" if pr.cohort else "no"],
+        ]
+    stages.append({
+        "id": "flag", "title": "Flag — calibrated risk vs cutoff",
+        "status": "ok" if pr is not None else "skipped",
+        "rows": flag_rows or [["Flag", "no prediction"]],
+        "note": "3712/13998 test rows flag high-risk because isotonic ties "
+                "cluster at the cutoff.",
+    })
+
+    # 7) plan ------------------------------------------------------------- #
+    if plan is not None:
+        plan_rows = [
+            ["Intervention", plan.intervention.name],
+            ["Target concept", plan.intervention.target_concept],
+            ["Status", plan.status],
+            ["Minutes", str(plan.minutes)],
+        ]
+        plan_status = "ok"
+    else:
+        plan_rows, plan_status = [["Plan", "none — no eligible action"]], "skipped"
+    stages.append({
+        "id": "plan", "title": "Decide — optimizer picks the action",
+        "status": plan_status, "rows": plan_rows,
+        "note": "Actions come from the intervention catalog; the optimizer "
+                "maximizes expected reach per coordinator-minute.",
+    })
+
+    # 8) tasks ------------------------------------------------------------ #
+    stages.append({
+        "id": "tasks", "title": "Act — follow-up tasks created",
+        "status": "ok" if tasks else "skipped",
+        "rows": [[t.title, f"{t.status} · due {t.due_date}"] for t in tasks]
+                or [["Tasks", "none created yet"]],
+        "note": "Tasks are only created when a clinician approves the plan.",
+    })
+
+    # 9) audit ------------------------------------------------------------- #
+    stages.append({
+        "id": "audit", "title": "Audit — every decision logged",
+        "status": "ok" if audits else "skipped",
+        "rows": [[f"{a.entity} #{a.entity_id} · {a.field}",
+                  f"{a.old_value} → {a.new_value} ({a.role})"] for a in audits[:6]]
+                or [["Audit entries", "none yet"]],
+        "note": f"{len(audits)} recent entries for this patient.",
+    })
+
+    return {
+        "patient_id": p.id,
+        "patient_nbr": p.patient_nbr,
+        "stages": stages,
+        "label": "Every number in this app can be traced to this chain.",
+    }
+
+
+# --------------------------------------------------------------------- #
+# model rigor: majority vs logistic vs XGBoost vs calibrated
+# --------------------------------------------------------------------- #
+
+@app.get("/model/rigor")
+def model_rigor():
+    from backend.ml import rigor as rigor_mod
+
+    out = rigor_mod.rigor()
+    metrics = _metrics()
+    out["metrics"] = {
+        k: metrics.get(k) for k in
+        ("roc_auc", "pr_auc", "base_rate_test", "top20_capture",
+         "high_risk_cutoff", "calibration")
+    }
+    try:
+        out["fairness"] = json.loads((ARTIFACTS / "fairness.json").read_text())
+    except Exception:
+        out["fairness"] = None
+    return out
+
+
+# --------------------------------------------------------------------- #
+# guardrail demo: why we do not trust raw LLM output
+# --------------------------------------------------------------------- #
+
+class GuardrailIn(BaseModel):
+    text: str
+
+
+@app.post("/llm/guardrail")
+def llm_guardrail(body: GuardrailIn):
+    """Run candidate LLM output through the slot validator and report every
+    violation. Code decides what ships — the model only proposes text."""
+    reasons = tmpl.explain_llm_text(body.text)
+    return {
+        "accepted": not reasons,
+        "reasons": reasons,
+        "rule": "The LLM may only write slot placeholders; code fills them "
+                "from the record. Numbers, dates and drug names are rejected.",
+        "llm_configured": tmpl.llm_configured(),
+    }
+
+
+# --------------------------------------------------------------------- #
+# 7-day bed demand forecast (bonus: bed-capacity estimate)
+# --------------------------------------------------------------------- #
+
+@app.get("/forecast/beds")
+def forecast_beds(db: Session = Depends(get_db)):
+    """Expected readmissions over the next 7 days for today's cohort, per
+    department, plus the beds they occupy.
+
+    Assumption (stated in the payload): constant daily hazard over the
+    30-day window, i.e. p(day) ≈ risk / 30. Band is a Poisson 90% interval.
+    This is an estimate for planning, not a clinical forecast.
+    """
+    import math
+
+    preds = list(db.scalars(
+        select(Prediction).where(Prediction.cohort.is_(True))
+    ).all())
+    if not preds:
+        raise HTTPException(400, "No demo cohort found. Run `make seed` first.")
+
+    patients = {p.id: p for p in db.scalars(
+        select(Patient).where(Patient.id.in_([pr.patient_id for pr in preds]))
+    ).all()}
+    _, _, avg_stay = _department_aggregates(db)
+
+    by_dept: dict[str, dict] = {}
+    total_expected = 0.0
+    for pr in preds:
+        p = patients.get(pr.patient_id)
+        if p is None:
+            continue
+        dept = _department(p.medical_specialty)
+        daily = float(pr.risk_calibrated) / 30.0
+        expected_7d = daily * 7.0
+        acc = by_dept.setdefault(dept, {
+            "department": dept, "patients": 0,
+            "expected_readmissions_7d": 0.0, "cohort_risk_sum": 0.0,
+        })
+        acc["patients"] += 1
+        acc["expected_readmissions_7d"] += expected_7d
+        acc["cohort_risk_sum"] += float(pr.risk_calibrated)
+        total_expected += expected_7d
+
+    departments = sorted(by_dept.values(), key=lambda d: -d["expected_readmissions_7d"])
+    for d in departments:
+        mean = d["expected_readmissions_7d"]
+        # Poisson 90% band (normal approximation, clamped at 0)
+        lo = max(0.0, mean - 1.645 * math.sqrt(max(mean, 1e-9)))
+        hi = mean + 1.645 * math.sqrt(max(mean, 1e-9))
+        d["band_low_7d"] = lo
+        d["band_high_7d"] = hi
+        d["beds_per_day"] = mean * avg_stay / 7.0
+
+    lo_total = max(0.0, total_expected - 1.645 * math.sqrt(max(total_expected, 1e-9)))
+    hi_total = total_expected + 1.645 * math.sqrt(max(total_expected, 1e-9))
+
+    return {
+        "cohort_size": len(preds),
+        "window_days": 7,
+        "total_expected_readmissions_7d": total_expected,
+        "band_low_7d": lo_total,
+        "band_high_7d": hi_total,
+        "avg_stay_days": avg_stay,
+        "beds_per_day_total": total_expected * avg_stay / 7.0,
+        "departments": departments,
+        "assumption": "constant daily hazard over the 30-day window "
+                      "(p_day ≈ risk/30); Poisson 90% band; estimate for "
+                      "planning, not a clinical forecast.",
+        "source": "today's 60-patient discharge cohort, calibrated risks.",
+    }
+
+
+# --------------------------------------------------------------------- #
+# closed loop: task completion -> expected avoided recompute
+# --------------------------------------------------------------------- #
+
+@app.get("/tasks/summary")
+def tasks_summary(db: Session = Depends(get_db)):
+    """Cohort-level completion stats. Expected-avoided recompute sums
+    risk × intervention-effect for every patient whose task is Done —
+    labelled an assumption, consistent with the replay definitions."""
+    counts = dict(db.execute(
+        select(Task.status, func.count()).group_by(Task.status)
+    ).all())
+    total = sum(counts.values()) or 0
+    done = int(counts.get("Done", 0))
+
+    # patients with at least one Done task
+    done_patient_ids = list(db.scalars(
+        select(Task.patient_id).where(Task.status == "Done").distinct()
+    ).all())
+
+    expected_avoided = 0.0
+    patients_covered = 0
+    if done_patient_ids:
+        rows = db.execute(
+            select(Prediction, Plan)
+            .join(Plan, Plan.patient_id == Prediction.patient_id)
+            .where(Prediction.patient_id.in_(done_patient_ids))
+        ).all()
+        seen: set[int] = set()
+        for pr, plan in rows:
+            if pr.patient_id in seen:
+                continue
+            seen.add(pr.patient_id)
+            mid = mid_effect({
+                "effect_low": plan.intervention.effect_low,
+                "effect_high": plan.intervention.effect_high,
+            })
+            expected_avoided += float(pr.risk_calibrated) * mid
+            patients_covered += 1
+
+    return {
+        "counts": counts,
+        "total": total,
+        "done": done,
+        "completion_rate": (done / total) if total else 0.0,
+        "patients_covered": patients_covered,
+        "expected_avoided_from_done": expected_avoided,
+        "label": "assumption, not a prediction",
+        "note": "risk × intervention effect (mid) for each patient with a "
+                "completed task; the replay uses the same definition.",
     }

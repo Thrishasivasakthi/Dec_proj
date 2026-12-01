@@ -10,12 +10,19 @@ import {
   YAxis,
 } from "recharts";
 import { api } from "../api.js";
-import { AssumptionTag, Card, ErrorBox, Spinner, Stat } from "../components/bits.jsx";
+import {
+  AssumptionTag,
+  Card,
+  ErrorBox,
+  PageHeader,
+  Spinner,
+  Stat,
+} from "../components/bits.jsx";
 
 const COLORS = {
   human: "#64748b",
   risk_only: "#2563eb",
-  caretrace: "#0f766e",
+  caretrace: "#1e3a5f",
 };
 
 export default function Duel() {
@@ -95,12 +102,18 @@ export default function Duel() {
     <div className="space-y-4">
       <ErrorBox message={error} />
 
-      <Card title="Beat the AI — 15 patients, your budget vs two strategies">
+      <PageHeader
+        title="Beat the AI — 15 patients, your budget vs two strategies"
+        description="Risk stays hidden until you commit. Every judge gets the same 15 patients (seed 2042)."
+      />
+
+      <Card title="Pick your call list">
         <p className="text-sm text-slate-600 mb-3">
-          Risk is hidden. Each patient shows age band, top drivers and the matched
-          intervention + minutes. Pick the patients you would call, staying inside
-          the budget. Then press <b>Reveal</b> to score your picks against
-          risk-only and CareTrace on both metrics. Nothing is rigged.
+          Risk is hidden. Each patient shows the <b>modifiable</b> drivers (the
+          factors an intervention can act on), greyed-out fixed context, and the
+          matched intervention + minutes. Pick the patients you would call,
+          staying inside the budget. Then press <b>Reveal</b> to score your picks
+          against risk-only and CareTrace on both metrics. Nothing is rigged.
         </p>
 
         <div className="flex flex-wrap items-center gap-4 mb-3">
@@ -127,7 +140,7 @@ export default function Duel() {
             <span className="text-slate-500">minutes used</span>{" "}
             <span
               className={`font-semibold ${
-                used >= budget ? "text-rose-700" : "text-teal-800"
+                used >= budget ? "text-rose-700" : "text-primary-700"
               }`}
             >
               {used} / {budget}
@@ -149,7 +162,7 @@ export default function Duel() {
                 onClick={() => toggle(p.patient_nbr)}
                 className={`text-left border rounded-lg p-3 transition ${
                   isPicked
-                    ? "border-teal-500 bg-teal-50"
+                    ? "border-primary-400 bg-primary-50"
                     : overBudget
                     ? "border-slate-200 bg-slate-50 opacity-50 cursor-not-allowed"
                     : "border-slate-200 bg-white hover:bg-slate-50"
@@ -161,23 +174,32 @@ export default function Duel() {
                   </span>
                   <span className="text-xs text-slate-500">{p.age}</span>
                 </div>
-                <div className="text-xs text-slate-700 mt-1">
-                  {p.top_drivers.join(", ")}
-                </div>
-                <div className="text-xs text-teal-800 mt-1">
+                <div className="text-xs text-primary-700 font-medium mt-1">
                   {p.action}{" "}
                   <span className="text-slate-400">({p.minutes} min)</span>
+                </div>
+                <div className="text-[11px] text-slate-600 mt-1">
+                  <span className="text-slate-400">modifiable:</span>{" "}
+                  {p.top_drivers.join(", ") || "—"}
+                </div>
+                <div className="text-[11px] text-slate-400 mt-0.5">
+                  fixed: {(p.fixed_drivers || []).join(", ") || "—"}
                 </div>
               </button>
             );
           })}
         </div>
+        <p className="text-[11px] text-slate-500 mt-2">
+          Fixed context (age, prior use, admission type, stay severity) is what
+          makes a patient eligible at all — it never ranks one call above
+          another, so only modifiable drivers are shown as drivers.
+        </p>
 
         <div className="flex gap-2 mt-4">
           <button
             onClick={reveal}
             disabled={busy || picked.length === 0 || !!result}
-            className="px-4 py-2 rounded-md bg-teal-700 text-white text-sm disabled:opacity-40"
+            className="px-4 py-2 rounded-lg bg-primary text-white text-sm font-medium disabled:opacity-40 hover:bg-primary-700"
           >
             {busy ? "Scoring…" : "Reveal"}
           </button>
